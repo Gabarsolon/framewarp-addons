@@ -29,7 +29,7 @@ struct Host {
 };
 template <reshade::addon_event Event>
 using Callback = typename reshade::addon_event_traits<Event>::decl;
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 2;
 // Every callback except start and stop may be null: the loader then skips it.
 struct Core {
     uint32_t version, size;
@@ -37,6 +37,7 @@ struct Core {
     void (*stop)();                           // release everything the core made, NGX included
     Callback<reshade::addon_event::init_device> init_device; // only for a device made after the core started
     Callback<reshade::addon_event::destroy_device> destroy_device;
+    Callback<reshade::addon_event::init_command_list> init_command_list; // the inner (native) list of a list the core makes through the game's device
     Callback<reshade::addon_event::draw> draw;
     Callback<reshade::addon_event::draw_indexed> draw_indexed;
     Callback<reshade::addon_event::dispatch> dispatch;

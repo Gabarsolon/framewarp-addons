@@ -29,4 +29,7 @@ void remove();
 bool installed();
 Snapshot snapshot();
 const char *tag_name(uint32_t type);
+// The device as the game has it (ReShade's wrapper of the native one, Streamline's of that), learnt from the command
+// list of the game's first slEvaluateFeature. Not AddRef'd for the caller; valid until remove(). Null before then.
+void *game_device();
 }

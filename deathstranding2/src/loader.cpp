@@ -90,6 +90,11 @@ void destroy_device(device *owner) {
     if (g_device == owner) g_device = nullptr;
     const std::lock_guard lock(g_metadata.mutex); g_metadata.resources.clear();
 }
+void init_command_list(command_list *cmd) {
+    if (!d3d12(cmd->get_device())) return;
+    const std::shared_lock gate(g_gate); const Inside inside;
+    if (core() && core()->init_command_list) core()->init_command_list(cmd);
+}
 void init_resource(device *owner, const resource_desc &desc, const subresource_data *, resource_usage, resource handle) {
     if (!d3d12(owner)) return;
     const std::lock_guard lock(g_metadata.mutex); g_metadata.resources[handle.handle] = desc;
@@ -147,6 +152,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         g_dir = path; g_dir.resize(g_dir.find_last_of(L'\\'));
         reshade::register_event<reshade::addon_event::init_device>(init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(destroy_device);
+        reshade::register_event<reshade::addon_event::init_command_list>(init_command_list);
         reshade::register_event<reshade::addon_event::init_resource>(init_resource);
         reshade::register_event<reshade::addon_event::destroy_resource>(destroy_resource);
         reshade::register_event<reshade::addon_event::draw>(draw);

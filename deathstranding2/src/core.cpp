@@ -8,6 +8,7 @@
 #include "host.h"
 #include "latewarp.h"
 #include "slhook.h"
+#include "warp.h"
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <algorithm>
@@ -42,6 +43,7 @@ std::string g_status = "not started", g_sl_status = "not hooked yet";
 std::atomic<uint64_t> g_ev_draw{0}, g_ev_indexed{0}, g_ev_dispatch{0}, g_ev_indirect{0}, g_ev_targets{0}, g_ev_present{0};
 
 std::unique_ptr<Latewarp> g_warp;
+warp::Settings g_ws;               // stage 2 test; never saved, always starts off
 bool g_warp_wanted = false;
 
 std::wstring dir() { return g_host.dir; }
@@ -162,8 +164,10 @@ void write_probe() {
     log_line("probe written");
 }
 bool init_warp() {
-    if (!g_host.device) { g_status = "no D3D12 device yet"; return false; }
-    auto *device = reinterpret_cast<ID3D12Device *>(g_host.device->get_native());
+    // NGX must be started on the device as the game has it: the wrapper that ReShade and Streamline put round the
+    // native one. Its descriptor heaps are wrapped too, and a list made on the native device cannot bind them.
+    auto *device = reinterpret_cast<ID3D12Device *>(slhook::game_device());
+    if (!device) { g_status = "wait until the game has evaluated DLSS once (the Streamline section shows hooked)"; return false; }
     IDXGIFactory4 *factory = nullptr; IDXGIAdapter *adapter = nullptr;
     if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
         factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter));
@@ -178,7 +182,8 @@ bool init_warp() {
 // Proof that the runtime really works here: create the feature on a throwaway command list and queue.
 bool test_create_feature() {
     if (!g_warp || !g_warp->ready() || !g_host.device) { g_status = "start NGX first"; return false; }
-    auto *device = reinterpret_cast<ID3D12Device *>(g_host.device->get_native());
+    auto *device = reinterpret_cast<ID3D12Device *>(slhook::game_device());
+    if (!device) { g_status = "no game device yet"; return false; }
     ID3D12CommandQueue *queue = nullptr; ID3D12CommandAllocator *allocator = nullptr;
     ID3D12GraphicsCommandList *list = nullptr; ID3D12Fence *fence = nullptr;
     D3D12_COMMAND_QUEUE_DESC qd{}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -207,6 +212,7 @@ bool test_create_feature() {
 }
 bool g_test_wanted = false;
 void stop_warp() {
+    warp::release(nullptr);   // waits for the GPU, so the feature below is not freed under work in flight
     // Not yet driving the GPU, so nothing can be in flight. Once evaluate() records
     // work this must wait for the queue before shutdown.
     g_warp.reset();
@@ -262,6 +268,7 @@ void present(effect_runtime *runtime) {
     ++g_ev_present;
     // Hook only after the old core is gone (this runs after the swap), and retry while Streamline is not up yet.
     if (!slhook::installed() && g_ev_present % 120 == 1) { std::string error; if (!slhook::install(error)) g_sl_status = error; else g_sl_status = "hooked"; }
+    if (g_ws.enabled && g_warp) warp::run(runtime, *g_warp, slhook::snapshot(), g_ws);
     const auto frame = g_host.settings->frame.load();
     if (frame == g_seen_frame) return;
     g_seen_frame = frame;
@@ -311,11 +318,21 @@ void overlay(effect_runtime *) {
     if (g_warp_wanted) { g_warp_wanted = false; init_warp(); }
     if (g_warp && g_warp->ready() && ImGui::Button("Test: create the Frame Warp feature")) g_test_wanted = true;
     if (g_test_wanted) { g_test_wanted = false; test_create_feature(); }
+    ImGui::SeparatorText("Stage 2 test: warp with a fake camera");
+    ImGui::TextWrapped("Swings the view side to side with Frame Warp so you can see the whole path work. It replaces the picture you see; on any failure it leaves the game's picture alone.");
+    if (ImGui::Checkbox("Warp with the fake camera", &g_ws.enabled) && g_ws.enabled) { warp::release(nullptr); }
+    ImGui::SliderFloat("Swing (degrees each side)", &g_ws.degrees, 0.5f, 10.0f);
+    ImGui::SliderFloat("Seconds per swing", &g_ws.period, 1.0f, 10.0f);
+    ImGui::Checkbox("Give the runtime the UI colour and alpha (it lays the HUD over the warp)", &g_ws.use_ui);
+    ImGui::Checkbox("Also give it the back buffer (only with the UI)", &g_ws.use_backbuffer);
+    ImGui::Checkbox("Show the last warp again on frame generation's extra presents", &g_ws.repeat);
+    { const auto st = warp::stats(); ImGui::Text("%s  (frames %llu, warped %llu, failed %llu, skipped %llu, repeated %llu)", st.status.c_str(), (unsigned long long)st.frames, (unsigned long long)st.ok, (unsigned long long)st.failed, (unsigned long long)st.skipped, (unsigned long long)st.repeated); }
     ImGui::TextWrapped("Needs nvngx_latewarp.dll next to the game. The warp is not wired into the frame yet.");
     ImGui::Separator();
     ImGui::Checkbox("Enable hotkeys", &g_host.settings->hotkeys);
 }
-const ds2fw::Core g_api = {ds2fw::kVersion, sizeof(ds2fw::Core), start, stop, init_device, destroy_device, draw, draw_indexed, dispatch, indirect,
+void init_command_list(command_list *cmd) { warp::on_init_command_list(cmd); }
+const ds2fw::Core g_api = {ds2fw::kVersion, sizeof(ds2fw::Core), start, stop, init_device, destroy_device, init_command_list, draw, draw_indexed, dispatch, indirect,
                            bind_targets, present, overlay};
 }
 

@@ -76,6 +76,10 @@ the scene without the HUD (the same two things the Cyberpunk add-on borrows).
    D3D12 has no map events, so this is likely done by reading the engine's camera
    object, or by hooking upload copies.
 5. Stages 2 to 6 of [how-it-works.md](how-it-works.md#stages-every-game-goes-through).
+   **Stage 2 done (2026-12-17):** the fake camera swings the world while the HUD
+   stays still and nothing flickers, checked by the user in the game with 2x frame
+   generation. Inputs: the game's HUD-less colour, depth and UI colour+alpha tags
+   used at ReShade's present, the camera from `slSetConstants`, no back buffer.
 
 ## Met on the way
 
@@ -90,3 +94,7 @@ the scene without the HUD (the same two things the Cyberpunk add-on borrows).
   `GetFeatureRequirements`; restart the game after adding it.
 - The render targets are an aliased pool: every texture reports render target and
   unordered access, so usage flags cannot find the DLSS output. The Streamline tags can.
+- At ReShade's present the game's tagged HUD-less colour, depth and UI are still
+  intact on the present that follows a new `slSetConstants` call, so they can be read
+  there without a copy. The other present of each 2x frame-generation pair is shown
+  the last warp again.

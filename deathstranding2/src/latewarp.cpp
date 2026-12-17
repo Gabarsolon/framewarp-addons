@@ -144,21 +144,24 @@ bool Latewarp::evaluate(ID3D12GraphicsCommandList* list, const WarpInputs& in, b
         if (!createFeature(list, in.width, in.height)) return false;
     }
 
-    p->Set("Latewarp.Backbuffer", in.backbuffer);
+    // The back buffer only with the UI (it is the picture the UI's delta is laid on). The UI may go alone, as the
+    // reflex2warp add-on does: the runtime then lays it over the warped HUD-less picture itself.
+    ID3D12Resource* const back = in.uiColorAlpha ? in.backbuffer : nullptr;
+    ID3D12Resource* const ui = in.uiColorAlpha;
+    p->Set("Latewarp.Backbuffer", back);
     p->Set("Latewarp.HudlessColor", in.hudless);
-    p->Set("Latewarp.UIColorAlpha", in.uiColorAlpha);
+    p->Set("Latewarp.UIColorAlpha", ui);
     p->Set("Depth", in.depth);
-    p->Set("MotionVectors", in.motion);
+    p->Set("MotionVectors", static_cast<ID3D12Resource*>(nullptr));
     p->Set("Latewarp.NoWarpMask", in.noWarpMask);
     p->Set("Output", in.output);
     // Subrects left at zero mean "the whole texture"; set them anyway so the contract is visible.
-    setSubrect(p, "Latewarp.Backbuffer", in.width, in.height);
+    setSubrect(p, "Latewarp.Backbuffer", back ? in.width : 0, back ? in.height : 0);
     setSubrect(p, "Latewarp.HudlessColor", in.width, in.height);
-    setSubrect(p, "Latewarp.UIColorAlpha", in.width, in.height);
-    setSubrect(p, "Latewarp.Depth", in.width, in.height);
-    setSubrect(p, "Latewarp.MV", in.width, in.height);
+    setSubrect(p, "Latewarp.UIColorAlpha", ui ? in.width : 0, ui ? in.height : 0);
+    setSubrect(p, "Latewarp.Depth", in.depthWidth ? in.depthWidth : in.width, in.depthHeight ? in.depthHeight : in.height);
     setSubrect(p, "Latewarp.Output", in.width, in.height);
-    setSubrect(p, "Latewarp.NoWarpMask", in.width, in.height);
+    setSubrect(p, "Latewarp.NoWarpMask", in.noWarpMask ? in.width : 0, in.noWarpMask ? in.height : 0);   // a size with no mask behind it is read
 
     p->Set("Latewarp.MatrixBuffer", static_cast<void*>(in.matrixBuffer));
     if (!in.matrixBuffer && havePointers) {

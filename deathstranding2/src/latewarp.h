@@ -26,7 +26,8 @@ struct WarpInputs {
     ID3D12Resource* motion = nullptr;      // optional: accepted, but no GPU kernel in this build reads it
     ID3D12Resource* noWarpMask = nullptr;  // optional: non-zero pixels are left where they are (weapon, HUD)
     ID3D12Resource* output = nullptr;      // warped result
-    uint32_t width = 0, height = 0;
+    uint32_t width = 0, height = 0;          // output and colour size
+    uint32_t depthWidth = 0, depthHeight = 0; // 0: same as width and height (depth may be at render size)
     bool depthInverted = false;
     // Camera, route 1: four matrices latched on the CPU while evaluate() records.
     // "rendered" = the camera the colour/depth was drawn with, "target" = the newest camera to warp to.

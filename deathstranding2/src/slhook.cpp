@@ -2,6 +2,7 @@
 #include "slhook.h"
 #include <windows.h>
 #include <MinHook.h>
+#include <d3d12.h>
 #include <sl.h>
 #include <sl_consts.h>
 #include <sl_core_api.h>
@@ -20,10 +21,13 @@ bool g_installed = false;
 
 using TagForFrameFn = sl::Result(const sl::FrameToken &, const sl::ViewportHandle &, const sl::ResourceTag *, uint32_t, sl::CommandBuffer *);
 using TagFn = sl::Result(const sl::ViewportHandle &, const sl::ResourceTag *, uint32_t, sl::CommandBuffer *);
+using EvaluateFn = sl::Result(uint32_t, const sl::FrameToken &, const sl::BaseStructure **, uint32_t, sl::CommandBuffer *);
 using ConstantsFn = sl::Result(const sl::Constants &, const sl::FrameToken &, const sl::ViewportHandle &);
 TagForFrameFn *g_real_tag_for_frame = nullptr;
 TagFn *g_real_tag = nullptr;
 ConstantsFn *g_real_constants = nullptr;
+EvaluateFn *g_real_evaluate = nullptr;
+ID3D12Device *g_game_device = nullptr;
 
 void record_tags(const sl::ResourceTag *tags, uint32_t count) {
     if (!tags) return;
@@ -68,6 +72,17 @@ sl::Result detour_constants(const sl::Constants &c, const sl::FrameToken &frame,
     }
     return g_real_constants(c, frame, viewport);
 }
+sl::Result detour_evaluate(uint32_t feature, const sl::FrameToken &frame, const sl::BaseStructure **inputs, uint32_t count, sl::CommandBuffer *cmd) {
+    if (!g_game_device && cmd) {
+        // The list the game records on belongs to the game's device, wrappers and all.
+        ID3D12Device *device = nullptr;
+        if (SUCCEEDED(reinterpret_cast<ID3D12GraphicsCommandList *>(cmd)->GetDevice(IID_PPV_ARGS(&device))) && device) {
+            const std::lock_guard lock(g_mutex);
+            if (!g_game_device) g_game_device = device; else device->Release();
+        }
+    }
+    return g_real_evaluate(feature, frame, inputs, count, cmd);
+}
 bool hook(HMODULE module, const char *name, void *detour, void **original, std::string &error) {
     void *target = reinterpret_cast<void *>(GetProcAddress(module, name));
     if (!target) return true;   // an older or newer Streamline may lack it: not an error
@@ -84,7 +99,8 @@ bool install(std::string &error) {
     if (init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) { error = "MinHook init failed"; return false; }
     bool ok = hook(module, "slSetTagForFrame", reinterpret_cast<void *>(detour_tag_for_frame), reinterpret_cast<void **>(&g_real_tag_for_frame), error) &&
               hook(module, "slSetTag", reinterpret_cast<void *>(detour_tag), reinterpret_cast<void **>(&g_real_tag), error) &&
-              hook(module, "slSetConstants", reinterpret_cast<void *>(detour_constants), reinterpret_cast<void **>(&g_real_constants), error);
+              hook(module, "slSetConstants", reinterpret_cast<void *>(detour_constants), reinterpret_cast<void **>(&g_real_constants), error) &&
+              hook(module, "slEvaluateFeature", reinterpret_cast<void *>(detour_evaluate), reinterpret_cast<void **>(&g_real_evaluate), error);
     if (!ok) { MH_DisableHook(MH_ALL_HOOKS); MH_RemoveHook(MH_ALL_HOOKS); return false; }
     g_installed = true;
     return true;
@@ -95,9 +111,11 @@ void remove() {
     MH_RemoveHook(MH_ALL_HOOKS);
     MH_Uninitialize();
     Sleep(50);   // let a thread that was inside a detour leave it before the code goes
+    if (g_game_device) { g_game_device->Release(); g_game_device = nullptr; }
     g_installed = false;
 }
 bool installed() { return g_installed; }
+void *game_device() { const std::lock_guard lock(g_mutex); return g_game_device; }
 Snapshot snapshot() {
     const std::lock_guard lock(g_mutex);
     Snapshot s;
