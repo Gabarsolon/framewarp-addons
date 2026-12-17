@@ -63,8 +63,11 @@ bool Latewarp::init(ID3D12Device* device, IDXGIAdapter* adapter, const std::wstr
     const uint32_t r = NVSDK_NGX_D3D12_GetFeatureRequirements(adapter, &info, &req);
     logf("[latewarp] GetFeatureRequirements result=0x%08X FeatureSupported=0x%X MinHWArchitecture=0x%X MinOSVersion=%s",
          r, static_cast<unsigned>(req.FeatureSupported), req.MinHWArchitecture, req.MinOSVersion);
-    if (!check(r, "feature requirements")) return false;
-    if (req.FeatureSupported != 0) {
+    // Ours: some NGX setups answer NotImplemented here (0xBAD00012) although creating the feature may
+    // still work, so a failed query is logged and not fatal. The creation test decides.
+    const bool queried = NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r));
+    if (!queried) logf("[latewarp] feature requirements query failed (0x%08X), continuing", r);
+    if (queried && req.FeatureSupported != 0) {
         char buf[200];
         snprintf(buf, sizeof(buf), "Frame Warp unsupported here (support bits 0x%X:%s%s%s%s)", static_cast<unsigned>(req.FeatureSupported),
                  (req.FeatureSupported & 1) ? " check-not-present" : "", (req.FeatureSupported & 2) ? " driver-too-old" : "",
@@ -114,6 +117,21 @@ void Latewarp::buildMatrixBuffer(float out[32], const float* targetWorldToView, 
     XMStoreFloat4x4(reinterpret_cast<XMFLOAT4X4*>(out + 16), XMMatrixInverse(nullptr, m));
 }
 
+bool Latewarp::createFeature(ID3D12GraphicsCommandList* list, uint32_t width, uint32_t height) {
+    if (!supported_) return false;
+    releaseFeature();
+    params_->Set("Latewarp.Output.Width", width);
+    params_->Set("Latewarp.Output.Height", height);
+    if (!check(NVSDK_NGX_D3D12_CreateFeature(list, kLatewarpFeature, params_, &feature_), "create feature")) {
+        feature_ = nullptr;
+        return false;
+    }
+    width_ = width;
+    height_ = height;
+    logf("[latewarp] feature created %ux%u", width_, height_);
+    return true;
+}
+
 bool Latewarp::evaluate(ID3D12GraphicsCommandList* list, const WarpInputs& in, bool isRenderedFrame) {
     if (!supported_) return false;
     const bool havePointers = in.renderedWorldToView && in.renderedViewToClip && in.targetWorldToView && in.targetViewToClip;
@@ -123,16 +141,7 @@ bool Latewarp::evaluate(ID3D12GraphicsCommandList* list, const WarpInputs& in, b
     }
     NVSDK_NGX_Parameter* p = params_;
     if (!feature_ || width_ != in.width || height_ != in.height) {
-        releaseFeature();
-        p->Set("Latewarp.Output.Width", in.width);
-        p->Set("Latewarp.Output.Height", in.height);
-        if (!check(NVSDK_NGX_D3D12_CreateFeature(list, kLatewarpFeature, p, &feature_), "create feature")) {
-            feature_ = nullptr;
-            return false;
-        }
-        width_ = in.width;
-        height_ = in.height;
-        logf("[latewarp] feature created %ux%u", width_, height_);
+        if (!createFeature(list, in.width, in.height)) return false;
     }
 
     p->Set("Latewarp.Backbuffer", in.backbuffer);

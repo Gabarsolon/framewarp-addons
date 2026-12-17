@@ -63,7 +63,8 @@ descriptor heaps on the command list: re-bind yours afterwards.
 download only the NVIDIA files from THE FINALS (free, Steam app `2073850`, no
 install) with
 [DepotDownloader](https://github.com/SteamRE/DepotDownloader), whose filelist is
-in warp-lab's `scripts/reflex2-files.txt`. The sample app id `231313132` is
+in `tools/reflex2-files.txt`. `tools\get-latewarp.cmd "<game folder>"` does all of it, QR sign-in
+included, and copies the DLL into the game folder (the Steam sign-in is yours to approve). The sample app id `231313132` is
 accepted by NGX for local development. Put `nvngx_latewarp.dll` next to the game.
 
 ## Open questions

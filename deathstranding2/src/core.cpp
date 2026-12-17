@@ -31,7 +31,10 @@ std::map<uint64_t, std::vector<uint64_t>> g_bound_targets; // command list -> re
 uint64_t g_seen_frame = 0;
 uint32_t g_swap_w = 0, g_swap_h = 0, g_swap_format = 0;
 uint32_t g_draws = 0, g_dispatches = 0, g_last_draws = 0, g_last_dispatches = 0;
-bool g_probe = true;
+bool g_probe = true, g_freeze = false;
+StatMap g_shown;               // what the overlay prints; refreshed about once a second so it does not flicker
+uint64_t g_shown_frame = 0;
+uint32_t g_shown_draws = 0, g_shown_dispatches = 0;
 std::string g_status = "not started";
 
 std::unique_ptr<Latewarp> g_warp;
@@ -92,7 +95,8 @@ void note(uint64_t handle, bool depth, bool bind) {
 std::vector<std::pair<uint64_t, Stat>> ranked(const StatMap &map, bool depth) {
     std::vector<std::pair<uint64_t, Stat>> out;
     for (const auto &e : map) if (e.second.depth == depth && e.second.draws) out.push_back(e);
-    std::sort(out.begin(), out.end(), [](const auto &a, const auto &b) { return a.second.draws > b.second.draws; });
+    // Handle breaks ties so equal counts never swap places between refreshes.
+    std::sort(out.begin(), out.end(), [](const auto &a, const auto &b) { return a.second.draws != b.second.draws ? a.second.draws > b.second.draws : a.first < b.first; });
     return out;
 }
 void write_probe() {
@@ -126,6 +130,37 @@ bool init_warp() {
     g_status = g_warp->status();
     return ok;
 }
+// Proof that the runtime really works here: create the feature on a throwaway command list and queue.
+bool test_create_feature() {
+    if (!g_warp || !g_warp->ready() || !g_host.device) { g_status = "start NGX first"; return false; }
+    auto *device = reinterpret_cast<ID3D12Device *>(g_host.device->get_native());
+    ID3D12CommandQueue *queue = nullptr; ID3D12CommandAllocator *allocator = nullptr;
+    ID3D12GraphicsCommandList *list = nullptr; ID3D12Fence *fence = nullptr;
+    D3D12_COMMAND_QUEUE_DESC qd{}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    bool ok = false;
+    if (SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) &&
+        SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) &&
+        SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr, IID_PPV_ARGS(&list))) &&
+        SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+        ok = g_warp->createFeature(list, g_swap_w ? g_swap_w : 1920, g_swap_h ? g_swap_h : 1080);
+        list->Close();
+        ID3D12CommandList *lists[] = {list};
+        queue->ExecuteCommandLists(1, lists);
+        queue->Signal(fence, 1);
+        HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        fence->SetEventOnCompletion(1, event);
+        WaitForSingleObject(event, 5000);   // the throwaway queue must finish before its objects go
+        CloseHandle(event);
+        g_warp->releaseFeature();
+    }
+    if (fence) fence->Release();
+    if (list) list->Release();
+    if (allocator) allocator->Release();
+    if (queue) queue->Release();
+    g_status = ok ? "feature creation works on this device" : g_warp->status();
+    return ok;
+}
+bool g_test_wanted = false;
 void stop_warp() {
     // Not yet driving the GPU, so nothing can be in flight. Once evaluate() records
     // work this must wait for the queue before shutdown.
@@ -188,9 +223,13 @@ void present(effect_runtime *runtime) {
 }
 void overlay(effect_runtime *) {
     ImGui::Checkbox("Probe the frame (counts depth buffers and render targets)", &g_probe);
-    ImGui::Text("Back buffer %ux%u %s; last frame %u draws, %u dispatches", g_swap_w, g_swap_h, describe(g_swap_format).c_str(), g_last_draws, g_last_dispatches);
-    StatMap last;
-    { const std::lock_guard lock(g_mutex); last = g_last; }
+    ImGui::Checkbox("Freeze the lists", &g_freeze);
+    if (!g_freeze && (g_shown.empty() || g_seen_frame >= g_shown_frame + 60 || g_seen_frame < g_shown_frame)) {
+        const std::lock_guard lock(g_mutex);
+        g_shown = g_last; g_shown_frame = g_seen_frame; g_shown_draws = g_last_draws; g_shown_dispatches = g_last_dispatches;
+    }
+    ImGui::Text("Back buffer %ux%u %s; %u draws, %u dispatches in a frame", g_swap_w, g_swap_h, describe(g_swap_format).c_str(), g_shown_draws, g_shown_dispatches);
+    const StatMap &last = g_shown;
     for (const bool depth : {true, false}) {
         ImGui::SeparatorText(depth ? "Depth buffers" : "Render targets");
         int shown = 0;
@@ -206,6 +245,8 @@ void overlay(effect_runtime *) {
     if (!g_warp && ImGui::Button("Start NGX and check Frame Warp support")) g_warp_wanted = true;
     if (g_warp && ImGui::Button("Shut Frame Warp down")) { stop_warp(); g_status = "shut down"; }
     if (g_warp_wanted) { g_warp_wanted = false; init_warp(); }
+    if (g_warp && g_warp->ready() && ImGui::Button("Test: create the Frame Warp feature")) g_test_wanted = true;
+    if (g_test_wanted) { g_test_wanted = false; test_create_feature(); }
     ImGui::TextWrapped("Needs nvngx_latewarp.dll next to the game. The warp is not wired into the frame yet.");
     ImGui::Separator();
     ImGui::Checkbox("Enable hotkeys", &g_host.settings->hotkeys);

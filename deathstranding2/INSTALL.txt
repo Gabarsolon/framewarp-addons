@@ -7,7 +7,7 @@ Requirements
 - ReShade WITH FULL ADD-ON SUPPORT (tested with 6.8.0), 64-bit, for the game exe.
 - nvngx_latewarp.dll, from THE FINALS (not included, not redistributable here):
   download only NVIDIA's files with DepotDownloader, Steam app 2073850; see
-  docs/frame-warp.md in the repository.
+  docs/frame-warp.md in the repository, or run tools\get-latewarp.cmd "<game folder>".
 
 Install
 1. Close the game.

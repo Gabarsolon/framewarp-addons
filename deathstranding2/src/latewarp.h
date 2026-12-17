@@ -47,6 +47,8 @@ public:
     ~Latewarp() { shutdown(); }
     // featureDir: folder that contains nvngx_latewarp.dll. logDir: writable folder for NGX logs.
     bool init(ID3D12Device* device, IDXGIAdapter* adapter, const std::wstring& featureDir, const std::wstring& logDir);
+    // Creates the feature for an output size on `list` (evaluate does this itself when the size changes).
+    bool createFeature(ID3D12GraphicsCommandList* list, uint32_t width, uint32_t height);
     // Records one evaluation into `list`. The runtime keeps no frame history: every call warps the
     // colour/depth passed in that call.
     //   isRenderedFrame = false: warp (the normal call, one per presented image).
