@@ -1,7 +1,8 @@
 # Death Stranding 2: On the Beach (PC)
 
-Status: **probe only.** Nothing is warped. The add-on builds, starts and stops
-cleanly in an offline test of its API; it has **not been run in the game**.
+Status: **probe only, run in the game.** Nothing is warped yet. The loader, hot swap,
+NGX start next to the game's own NGX, feature creation and the Streamline hooks all
+work in the running game (2026-12-17, user's PC).
 
 ## What is known
 
@@ -21,6 +22,32 @@ v1.10.89, exe `Crosshair.exe`):
   short, so frame generation state is visible in its own log.
 - Single-player, no anti-cheat known. Play offline anyway.
 
+## Measured in the game (2026-12-17)
+
+Render 1280x720 (DLSS Performance), output 2560x1440, swapchain `rgb10a2`, DLSS frame
+generation 2x (two presents per rendered frame). The game's own Streamline calls,
+hooked in `sl.interposer.dll` (2.13.0), hand over every input Frame Warp needs:
+
+| Streamline tag | Resource | Size, format |
+|---|---|---|
+| depth | `0000018c44c2a130` | 1280x720, reversed-Z (`depthInverted 1`) |
+| motion vectors | `0000018ca124a450` | 1280x720 `rg16f` |
+| **HUD-less colour** | `0000018ca177bcc0` | 2560x1440 `rgb10a2` |
+| scaling input colour | `0000018ca1765b50` | 1280x720 `r11g11b10f` |
+| scaling output colour (DLSS result) | `0000018c4458a440` | 2560x1440 `r11g11b10f` |
+| UI colour + alpha | `0000018ca177a190` | 2560x1440 `rgba8_srgb` |
+
+Handles are one session's pointers; they change every launch, so read them from the
+hook, never hard-code them. The camera constants of the same call: near 0.2, far
+10000, vertical fov 0.798 rad, aspect 16:9, world is Z-up, right-handed, looking down
+-Z in view space; `cameraViewToClip` is row-major for row vectors with `m22 = 2e-5`,
+`m23 = -1`, `m32 = 0.2` (reversed-Z). Two tag calls and one constants call per frame.
+
+Not yet known: whether the runtime accepts a depth buffer at render size (1280x720)
+next to colour at output size, or needs the 2560x1440 `r32` depth that also exists;
+where frame generation sits relative to ReShade's present; how to turn a stick
+value into a camera delta.
+
 ## Why it is a good candidate
 
 At 30 base fps one frame is 33 ms old, and frame generation holds a frame back on
@@ -38,7 +65,7 @@ the scene without the HUD (the same two things the Cyberpunk add-on borrows).
 
 ## Plan
 
-1. **Probe in game** (this build). Start the game with ReShade, open the overlay,
+1. **Probe in game** (done, see above). Start the game with ReShade, open the overlay,
    stand still, press *Write ds2fw-probe.txt*, then turn the camera and write it
    again. Read which depth buffer and which screen-size targets lead.
 2. **Check NGX coexistence**: press *Start NGX and check Frame Warp support* with
@@ -52,4 +79,14 @@ the scene without the HUD (the same two things the Cyberpunk add-on borrows).
 
 ## Met on the way
 
-Nothing yet.
+- The game creates **two** D3D12 devices at start; the first is thrown away at once.
+  ReShade loads and unloads the add-on for it, so `core started` appears twice in the
+  log. Not a bug.
+- With 2x frame generation the game presents twice per rendered frame. Counters that
+  reset on every present see an empty interval half the time; roll a snapshot over
+  only after an interval that drew something.
+- NGX looks for feature DLLs when it first starts. `nvngx_latewarp.dll` copied into
+  the folder while the game runs gives `0xBAD00012` (NotImplemented) from
+  `GetFeatureRequirements`; restart the game after adding it.
+- The render targets are an aliased pool: every texture reports render target and
+  unordered access, so usage flags cannot find the DLSS output. The Streamline tags can.

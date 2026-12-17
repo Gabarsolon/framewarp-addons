@@ -7,9 +7,11 @@
 #define ImTextureID ImU64
 #include "host.h"
 #include "latewarp.h"
+#include "slhook.h"
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <map>
@@ -35,7 +37,9 @@ bool g_probe = true, g_freeze = false;
 StatMap g_shown;               // what the overlay prints; refreshed about once a second so it does not flicker
 uint64_t g_shown_frame = 0;
 uint32_t g_shown_draws = 0, g_shown_dispatches = 0;
-std::string g_status = "not started";
+std::string g_status = "not started", g_sl_status = "not hooked yet";
+// Events the loader delivered, since the core started: tells a missing event from a missing resource.
+std::atomic<uint64_t> g_ev_draw{0}, g_ev_indexed{0}, g_ev_dispatch{0}, g_ev_indirect{0}, g_ev_targets{0}, g_ev_present{0};
 
 std::unique_ptr<Latewarp> g_warp;
 bool g_warp_wanted = false;
@@ -63,6 +67,11 @@ const char *format_name(uint32_t f) {
     case format::r32_typeless: return "r32t";
     case format::r16_float: return "r16f";
     case format::r16g16_float: return "rg16f";
+    case format::r32_g8_typeless: return "r32_g8t";
+    case format::r16g16_unorm: return "rg16un";
+    case format::r8_unorm: return "r8";
+    case format::r16_typeless: return "r16t";
+    case format::r8g8_unorm: return "rg8";
     default: return nullptr;
     }
 }
@@ -104,6 +113,7 @@ void write_probe() {
     { const std::lock_guard lock(g_mutex); last = g_last; }
     FILE *f = _wfopen((dir() + L"\\ds2fw-probe.txt").c_str(), L"w");
     if (!f) return;
+    fprintf(f, "events since start: present %llu draw %llu indexed %llu dispatch %llu indirect %llu targets %llu\n", (unsigned long long)g_ev_present, (unsigned long long)g_ev_draw, (unsigned long long)g_ev_indexed, (unsigned long long)g_ev_dispatch, (unsigned long long)g_ev_indirect, (unsigned long long)g_ev_targets);
     fprintf(f, "swapchain %ux%u %s\nframe draws %u dispatches %u\n\n", g_swap_w, g_swap_h, describe(g_swap_format).c_str(), g_last_draws, g_last_dispatches);
     for (const bool depth : {true, false}) {
         fprintf(f, depth ? "depth buffers, most draws first\n" : "render targets, most draws first\n");
@@ -112,6 +122,41 @@ void write_probe() {
                     describe(e.second.format).c_str(), e.second.binds, e.second.draws,
                     e.second.width == g_swap_w && e.second.height == g_swap_h ? "  (screen size)" : "");
         fputc('\n', f);
+    }
+    {
+        const auto sl = slhook::snapshot();
+        fprintf(f, "Streamline (%s): tag calls %llu, constants calls %llu\n", g_sl_status.c_str(), (unsigned long long)sl.tag_calls, (unsigned long long)sl.constants_calls);
+        for (const auto &t : sl.tags)
+            fprintf(f, "  tag %2u %-22s %016llx %ux%u format %u life %u state 0x%x\n", t.type, slhook::tag_name(t.type), (unsigned long long)t.native, t.width, t.height, t.format, t.lifecycle, t.state);
+        const auto &c = sl.camera;
+        if (c.valid) {
+            fprintf(f, "  camera (struct v%u): near %g far %g fov %g aspect %g depthInverted %d reset %d jitter %g %g mvecScale %g %g\n", c.structVersion, c.nearZ, c.farZ, c.fov, c.aspect, c.depthInverted, c.reset, c.jitter[0], c.jitter[1], c.mvecScale[0], c.mvecScale[1]);
+            fprintf(f, "  pos %g %g %g  fwd %g %g %g  up %g %g %g  right %g %g %g\n", c.pos[0], c.pos[1], c.pos[2], c.fwd[0], c.fwd[1], c.fwd[2], c.up[0], c.up[1], c.up[2], c.right[0], c.right[1], c.right[2]);
+            fprintf(f, "  viewToClip:"); for (int i = 0; i < 16; ++i) fprintf(f, " %g", c.viewToClip[i]); fprintf(f, "\n");
+        }
+        fputc('\n', f);
+    }
+    // Every texture the size of the screen or of the render, with how it can be used. DLSS writes its
+    // output as a UAV, so it never shows up as a render target above; the flags and format find it.
+    {
+        fprintf(f, "textures at screen size or render size (usage: R render target, D depth, S shader resource, U unordered access, C copy)\n");
+        std::vector<std::pair<uint64_t, resource_desc>> all;
+        {
+            const std::lock_guard lock(g_host.metadata->mutex);
+            for (const auto &e : g_host.metadata->resources)
+                if (e.second.type == resource_type::texture_2d && g_swap_w &&
+                    ((e.second.texture.width == g_swap_w && e.second.texture.height == g_swap_h) ||
+                     (e.second.texture.width == g_swap_w / 2 && e.second.texture.height == g_swap_h / 2))) all.push_back(e);
+        }
+        for (const auto &e : all) {
+            const auto u = e.second.usage;
+            auto has = [&](resource_usage f) { return (u & f) != resource_usage{}; };
+            fprintf(f, "  %016llx %ux%u %s %c%c%c%c%c%s\n", static_cast<unsigned long long>(e.first), e.second.texture.width, e.second.texture.height,
+                    describe(static_cast<uint32_t>(e.second.texture.format)).c_str(), has(resource_usage::render_target) ? 'R' : '-',
+                    has(resource_usage::depth_stencil) ? 'D' : '-', has(resource_usage::shader_resource) ? 'S' : '-',
+                    has(resource_usage::unordered_access) ? 'U' : '-', (has(resource_usage::copy_source) || has(resource_usage::copy_dest)) ? 'C' : '-',
+                    g_last.count(e.first) ? "  (drawn to last frame)" : "");
+        }
     }
     fclose(f);
     log_line("probe written");
@@ -176,6 +221,7 @@ bool start(const ds2fw::Host *host) {
 }
 void stop() {
     stop_warp();
+    slhook::remove();
     const std::lock_guard lock(g_mutex);
     g_current.clear(); g_last.clear(); g_bound_depth.clear(); g_bound_targets.clear();
     log_line("core stopped");
@@ -183,6 +229,7 @@ void stop() {
 void init_device(device *) {}
 void destroy_device(device *) { stop_warp(); }
 void bind_targets(command_list *cmd, uint32_t count, const resource_view *rtvs, resource_view dsv) {
+    ++g_ev_targets;
     if (!g_probe) return;
     auto *owner = cmd->get_device();
     const uint64_t key = cmd->get_native();
@@ -203,19 +250,26 @@ void count_draw(command_list *cmd) {
     if (const auto t = g_bound_targets.find(key); t != g_bound_targets.end())
         for (const auto handle : t->second) { const auto s = g_current.find(handle); if (s != g_current.end()) ++s->second.draws; }
 }
-bool draw(command_list *cmd, uint32_t, uint32_t, uint32_t, uint32_t) { count_draw(cmd); return false; }
-bool draw_indexed(command_list *cmd, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) { count_draw(cmd); return false; }
-bool dispatch(command_list *, uint32_t, uint32_t, uint32_t) { if (g_probe) { const std::lock_guard lock(g_mutex); ++g_dispatches; } return false; }
+bool draw(command_list *cmd, uint32_t, uint32_t, uint32_t, uint32_t) { ++g_ev_draw; count_draw(cmd); return false; }
+bool draw_indexed(command_list *cmd, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) { ++g_ev_indexed; count_draw(cmd); return false; }
+bool dispatch(command_list *, uint32_t, uint32_t, uint32_t) { ++g_ev_dispatch; if (g_probe) { const std::lock_guard lock(g_mutex); ++g_dispatches; } return false; }
 bool indirect(command_list *cmd, indirect_command type, resource, uint64_t, uint32_t, uint32_t) {
+    ++g_ev_indirect;
     if (type == indirect_command::dispatch) { if (g_probe) { const std::lock_guard lock(g_mutex); ++g_dispatches; } } else count_draw(cmd);
     return false;
 }
 void present(effect_runtime *runtime) {
+    ++g_ev_present;
+    // Hook only after the old core is gone (this runs after the swap), and retry while Streamline is not up yet.
+    if (!slhook::installed() && g_ev_present % 120 == 1) { std::string error; if (!slhook::install(error)) g_sl_status = error; else g_sl_status = "hooked"; }
     const auto frame = g_host.settings->frame.load();
     if (frame == g_seen_frame) return;
     g_seen_frame = frame;
     const auto desc = runtime->get_device()->get_resource_desc(runtime->get_current_back_buffer());
     const std::lock_guard lock(g_mutex);
+    // With frame generation the game presents twice per rendered frame; the second present has no draws
+    // before it. Only an interval that rendered something becomes the snapshot.
+    if (g_draws + g_dispatches < 100) return;
     g_swap_w = desc.texture.width; g_swap_h = desc.texture.height; g_swap_format = static_cast<uint32_t>(desc.texture.format);
     g_last = std::move(g_current); g_current.clear();
     g_last_draws = g_draws; g_last_dispatches = g_dispatches; g_draws = g_dispatches = 0;
@@ -223,6 +277,9 @@ void present(effect_runtime *runtime) {
 }
 void overlay(effect_runtime *) {
     ImGui::Checkbox("Probe the frame (counts depth buffers and render targets)", &g_probe);
+    ImGui::Text("Events since start: present %llu, draw %llu, indexed %llu, dispatch %llu, indirect %llu, targets %llu",
+                (unsigned long long)g_ev_present, (unsigned long long)g_ev_draw, (unsigned long long)g_ev_indexed,
+                (unsigned long long)g_ev_dispatch, (unsigned long long)g_ev_indirect, (unsigned long long)g_ev_targets);
     ImGui::Checkbox("Freeze the lists", &g_freeze);
     if (!g_freeze && (g_shown.empty() || g_seen_frame >= g_shown_frame + 60 || g_seen_frame < g_shown_frame)) {
         const std::lock_guard lock(g_mutex);
@@ -240,6 +297,13 @@ void overlay(effect_runtime *) {
         }
     }
     if (ImGui::Button("Write ds2fw-probe.txt")) write_probe();
+    ImGui::SeparatorText("Streamline (the game's own DLSS calls)");
+    {
+        const auto sl = slhook::snapshot();
+        ImGui::Text("%s; tag calls %llu, constants calls %llu", g_sl_status.c_str(), (unsigned long long)sl.tag_calls, (unsigned long long)sl.constants_calls);
+        for (const auto &t : sl.tags) ImGui::Text("%-22s %016llx %ux%u", slhook::tag_name(t.type), (unsigned long long)t.native, t.width, t.height);
+        if (sl.camera.valid) ImGui::Text("camera: fov %.3f near %.3f far %.1f, jitter %.3f %.3f", sl.camera.fov, sl.camera.nearZ, sl.camera.farZ, sl.camera.jitter[0], sl.camera.jitter[1]);
+    }
     ImGui::SeparatorText("Frame Warp runtime");
     ImGui::Text("%s", g_status.c_str());
     if (!g_warp && ImGui::Button("Start NGX and check Frame Warp support")) g_warp_wanted = true;
