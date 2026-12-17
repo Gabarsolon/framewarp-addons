@@ -1,0 +1,224 @@
+// Death Stranding 2 Frame Warp core, hot-swappable. Today it is a probe: it watches
+// which depth buffers and render targets the game binds, counts the draws that
+// use them, and can start NVIDIA's Frame Warp runtime (nvngx_latewarp.dll) on the
+// game's device. The warp itself is not wired in yet: it needs the pre-HUD colour,
+// the scene depth and the rendered and newest cameras, none of which are located.
+// See docs/death-stranding-2.md for what is known and what comes next.
+#define ImTextureID ImU64
+#include "host.h"
+#include "latewarp.h"
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace reshade::api;
+
+namespace {
+ds2fw::Host g_host;
+std::mutex g_mutex;          // guards the stat maps below; never held across D3D or ImGui calls
+
+struct Stat { uint32_t width = 0, height = 0, format = 0, binds = 0, draws = 0; bool depth = false; };
+using StatMap = std::map<uint64_t, Stat>;
+StatMap g_current, g_last;   // resource handle -> what the game did with it in one frame
+std::map<uint64_t, uint64_t> g_bound_depth;  // command list -> depth resource now bound
+std::map<uint64_t, std::vector<uint64_t>> g_bound_targets; // command list -> render targets now bound
+uint64_t g_seen_frame = 0;
+uint32_t g_swap_w = 0, g_swap_h = 0, g_swap_format = 0;
+uint32_t g_draws = 0, g_dispatches = 0, g_last_draws = 0, g_last_dispatches = 0;
+bool g_probe = true;
+std::string g_status = "not started";
+
+std::unique_ptr<Latewarp> g_warp;
+bool g_warp_wanted = false;
+
+std::wstring dir() { return g_host.dir; }
+void log_line(const char *format, ...) {
+    FILE *f = _wfopen((dir() + L"\\ds2fw.log").c_str(), L"a");
+    if (!f) return;
+    va_list args; va_start(args, format); vfprintf(f, format, args); va_end(args);
+    fputc('\n', f); fclose(f);
+}
+const char *format_name(uint32_t f) {
+    switch (static_cast<format>(f)) {
+    case format::d16_unorm: return "d16";
+    case format::d32_float: return "d32f";
+    case format::d32_float_s8_uint: return "d32f_s8";
+    case format::d24_unorm_s8_uint: return "d24_s8";
+    case format::r16g16b16a16_float: return "rgba16f";
+    case format::r11g11b10_float: return "r11g11b10f";
+    case format::r8g8b8a8_unorm: return "rgba8";
+    case format::r8g8b8a8_unorm_srgb: return "rgba8_srgb";
+    case format::b8g8r8a8_unorm: return "bgra8";
+    case format::r10g10b10a2_unorm: return "rgb10a2";
+    case format::r32_float: return "r32f";
+    case format::r32_typeless: return "r32t";
+    case format::r16_float: return "r16f";
+    case format::r16g16_float: return "rg16f";
+    default: return nullptr;
+    }
+}
+std::string describe(uint32_t f) {
+    char text[40];
+    if (const char *name = format_name(f)) return name;
+    snprintf(text, sizeof text, "format %u", f);
+    return text;
+}
+Stat make_stat(const resource_desc &desc, bool depth) {
+    Stat s; s.depth = depth;
+    if (desc.type == resource_type::texture_2d) { s.width = desc.texture.width; s.height = desc.texture.height; s.format = static_cast<uint32_t>(desc.texture.format); }
+    return s;
+}
+bool lookup(uint64_t handle, resource_desc &out) {
+    const std::lock_guard lock(g_host.metadata->mutex);
+    const auto it = g_host.metadata->resources.find(handle);
+    if (it == g_host.metadata->resources.end()) return false;
+    out = it->second; return true;
+}
+void note(uint64_t handle, bool depth, bool bind) {
+    if (!handle) return;
+    resource_desc desc;
+    if (!lookup(handle, desc) || desc.type != resource_type::texture_2d) return;
+    const std::lock_guard lock(g_mutex);
+    auto &s = g_current[handle];
+    if (!s.width) s = make_stat(desc, depth);
+    if (bind) ++s.binds;
+}
+std::vector<std::pair<uint64_t, Stat>> ranked(const StatMap &map, bool depth) {
+    std::vector<std::pair<uint64_t, Stat>> out;
+    for (const auto &e : map) if (e.second.depth == depth && e.second.draws) out.push_back(e);
+    std::sort(out.begin(), out.end(), [](const auto &a, const auto &b) { return a.second.draws > b.second.draws; });
+    return out;
+}
+void write_probe() {
+    std::map<uint64_t, Stat> last;
+    { const std::lock_guard lock(g_mutex); last = g_last; }
+    FILE *f = _wfopen((dir() + L"\\ds2fw-probe.txt").c_str(), L"w");
+    if (!f) return;
+    fprintf(f, "swapchain %ux%u %s\nframe draws %u dispatches %u\n\n", g_swap_w, g_swap_h, describe(g_swap_format).c_str(), g_last_draws, g_last_dispatches);
+    for (const bool depth : {true, false}) {
+        fprintf(f, depth ? "depth buffers, most draws first\n" : "render targets, most draws first\n");
+        for (const auto &e : ranked(last, depth))
+            fprintf(f, "  %016llx %ux%u %s binds %u draws %u%s\n", static_cast<unsigned long long>(e.first), e.second.width, e.second.height,
+                    describe(e.second.format).c_str(), e.second.binds, e.second.draws,
+                    e.second.width == g_swap_w && e.second.height == g_swap_h ? "  (screen size)" : "");
+        fputc('\n', f);
+    }
+    fclose(f);
+    log_line("probe written");
+}
+bool init_warp() {
+    if (!g_host.device) { g_status = "no D3D12 device yet"; return false; }
+    auto *device = reinterpret_cast<ID3D12Device *>(g_host.device->get_native());
+    IDXGIFactory4 *factory = nullptr; IDXGIAdapter *adapter = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+        factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter));
+        factory->Release();
+    }
+    g_warp = std::make_unique<Latewarp>();
+    const bool ok = g_warp->init(device, adapter, dir(), dir() + L"\\ds2fw_ngx");
+    if (adapter) adapter->Release();
+    g_status = g_warp->status();
+    return ok;
+}
+void stop_warp() {
+    // Not yet driving the GPU, so nothing can be in flight. Once evaluate() records
+    // work this must wait for the queue before shutdown.
+    g_warp.reset();
+}
+
+bool start(const ds2fw::Host *host) {
+    g_host = *host;
+    imgui_function_table_instance() = host->imgui;
+    g_status = "probing";
+    log_line("core started");
+    return true;
+}
+void stop() {
+    stop_warp();
+    const std::lock_guard lock(g_mutex);
+    g_current.clear(); g_last.clear(); g_bound_depth.clear(); g_bound_targets.clear();
+    log_line("core stopped");
+}
+void init_device(device *) {}
+void destroy_device(device *) { stop_warp(); }
+void bind_targets(command_list *cmd, uint32_t count, const resource_view *rtvs, resource_view dsv) {
+    if (!g_probe) return;
+    auto *owner = cmd->get_device();
+    const uint64_t key = cmd->get_native();
+    uint64_t depth = dsv.handle ? owner->get_resource_from_view(dsv).handle : 0;
+    std::vector<uint64_t> targets;
+    for (uint32_t i = 0; i < count; ++i) if (rtvs[i].handle) targets.push_back(owner->get_resource_from_view(rtvs[i]).handle);
+    note(depth, true, true);
+    for (const auto t : targets) note(t, false, true);
+    const std::lock_guard lock(g_mutex);
+    g_bound_depth[key] = depth; g_bound_targets[key] = std::move(targets);
+}
+void count_draw(command_list *cmd) {
+    if (!g_probe) return;
+    const uint64_t key = cmd->get_native();
+    const std::lock_guard lock(g_mutex);
+    ++g_draws;
+    if (const auto d = g_bound_depth.find(key); d != g_bound_depth.end() && d->second) { const auto s = g_current.find(d->second); if (s != g_current.end()) ++s->second.draws; }
+    if (const auto t = g_bound_targets.find(key); t != g_bound_targets.end())
+        for (const auto handle : t->second) { const auto s = g_current.find(handle); if (s != g_current.end()) ++s->second.draws; }
+}
+bool draw(command_list *cmd, uint32_t, uint32_t, uint32_t, uint32_t) { count_draw(cmd); return false; }
+bool draw_indexed(command_list *cmd, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) { count_draw(cmd); return false; }
+bool dispatch(command_list *, uint32_t, uint32_t, uint32_t) { if (g_probe) { const std::lock_guard lock(g_mutex); ++g_dispatches; } return false; }
+bool indirect(command_list *cmd, indirect_command type, resource, uint64_t, uint32_t, uint32_t) {
+    if (type == indirect_command::dispatch) { if (g_probe) { const std::lock_guard lock(g_mutex); ++g_dispatches; } } else count_draw(cmd);
+    return false;
+}
+void present(effect_runtime *runtime) {
+    const auto frame = g_host.settings->frame.load();
+    if (frame == g_seen_frame) return;
+    g_seen_frame = frame;
+    const auto desc = runtime->get_device()->get_resource_desc(runtime->get_current_back_buffer());
+    const std::lock_guard lock(g_mutex);
+    g_swap_w = desc.texture.width; g_swap_h = desc.texture.height; g_swap_format = static_cast<uint32_t>(desc.texture.format);
+    g_last = std::move(g_current); g_current.clear();
+    g_last_draws = g_draws; g_last_dispatches = g_dispatches; g_draws = g_dispatches = 0;
+    g_bound_depth.clear(); g_bound_targets.clear();   // command lists are re-recorded every frame
+}
+void overlay(effect_runtime *) {
+    ImGui::Checkbox("Probe the frame (counts depth buffers and render targets)", &g_probe);
+    ImGui::Text("Back buffer %ux%u %s; last frame %u draws, %u dispatches", g_swap_w, g_swap_h, describe(g_swap_format).c_str(), g_last_draws, g_last_dispatches);
+    StatMap last;
+    { const std::lock_guard lock(g_mutex); last = g_last; }
+    for (const bool depth : {true, false}) {
+        ImGui::SeparatorText(depth ? "Depth buffers" : "Render targets");
+        int shown = 0;
+        for (const auto &e : ranked(last, depth)) {
+            if (++shown > 8) break;
+            ImGui::Text("%016llx  %ux%u %s  draws %u%s", static_cast<unsigned long long>(e.first), e.second.width, e.second.height,
+                        describe(e.second.format).c_str(), e.second.draws, e.second.width == g_swap_w && e.second.height == g_swap_h ? "  [screen]" : "");
+        }
+    }
+    if (ImGui::Button("Write ds2fw-probe.txt")) write_probe();
+    ImGui::SeparatorText("Frame Warp runtime");
+    ImGui::Text("%s", g_status.c_str());
+    if (!g_warp && ImGui::Button("Start NGX and check Frame Warp support")) g_warp_wanted = true;
+    if (g_warp && ImGui::Button("Shut Frame Warp down")) { stop_warp(); g_status = "shut down"; }
+    if (g_warp_wanted) { g_warp_wanted = false; init_warp(); }
+    ImGui::TextWrapped("Needs nvngx_latewarp.dll next to the game. The warp is not wired into the frame yet.");
+    ImGui::Separator();
+    ImGui::Checkbox("Enable hotkeys", &g_host.settings->hotkeys);
+}
+const ds2fw::Core g_api = {ds2fw::kVersion, sizeof(ds2fw::Core), start, stop, init_device, destroy_device, draw, draw_indexed, dispatch, indirect,
+                           bind_targets, present, overlay};
+}
+
+void logf(const char *format, ...) {
+    char text[512];
+    va_list args; va_start(args, format); vsnprintf(text, sizeof text, format, args); va_end(args);
+    log_line("%s", text);
+}
+extern "C" __declspec(dllexport) const ds2fw::Core *ds2fw_get_core_api(uint32_t version, uint32_t size) {
+    return version == ds2fw::kVersion && size == sizeof(ds2fw::Core) ? &g_api : nullptr;
+}

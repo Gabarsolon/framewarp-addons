@@ -1,0 +1,20 @@
+build/
+external/
+deps/
+*.lib
+*.exp
+*.obj
+*.zip
+*.log
+# NVIDIA runtime files are not ours to publish
+nvngx_*.dll
+sl.*.dll
+# development copies the loader makes
+ds2fw_loaded/
+# probe output and captures
+ds2fw-probe*.txt
+*_capture/
+# Local upload credentials
+.env
+.env.*
+!.env.example

@@ -1,0 +1,32 @@
+Death Stranding 2: On the Beach (PC) Frame Warp 0.1.0 (probe only, not tested in game)
+Nothing is warped yet: this build lists what the game renders and can start the
+Frame Warp runtime. Play offline.
+
+Requirements
+- NVIDIA RTX graphics card and a current driver.
+- ReShade WITH FULL ADD-ON SUPPORT (tested with 6.8.0), 64-bit, for the game exe.
+- nvngx_latewarp.dll, from THE FINALS (not included, not redistributable here):
+  download only NVIDIA's files with DepotDownloader, Steam app 2073850; see
+  docs/frame-warp.md in the repository.
+
+Install
+1. Close the game.
+2. Put ds2fw.addon64 and ds2fw_core.dll next to the game exe (the folder with
+   ReShade's own files).
+3. Put nvngx_latewarp.dll in the same folder.
+4. Start the game, open ReShade (Home), Add-ons, DS2 Frame Warp.
+
+Use
+- Stand still, press "Write ds2fw-probe.txt", turn the camera, press it again.
+  Send both files and ds2fw.log with a bug report. Delete them afterwards.
+- "Start NGX and check Frame Warp support" shows whether the runtime accepts your
+  GPU and driver. It is untested next to the game's own NGX: if the game crashes,
+  say so.
+
+Updating
+ds2fw_core.dll can be replaced while the game runs; it is swapped in within about
+a second. ds2fw.addon64 needs the game closed.
+
+Remove
+Delete ds2fw.addon64, ds2fw_core.dll, ds2fw_loaded, ds2fw_ngx and the ds2fw*.log
+files.
